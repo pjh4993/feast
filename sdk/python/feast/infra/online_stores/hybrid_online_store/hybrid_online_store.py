@@ -39,6 +39,7 @@ Example FeatureView:
 The HybridOnlineStore will route requests to the correct online store based on the value of the tag specified by 'routing_tag'.
 """
 
+from collections import defaultdict
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -139,18 +140,24 @@ class HybridOnlineStore(OnlineStore):
         """
         Prepare a RepoConfig for the selected online store backend.
 
+        The caller's RepoConfig is left untouched: it is copied first, and the
+        backend's `conf` is copied before `type` is written into it. Callers hold
+        on to the hybrid config across several backends, so mutating either one
+        here would change what routing means for every later lookup.
+
         Args:
             config: The original Feast RepoConfig.
             online_store_type: The type of the online store backend to use.
         Returns:
             A dictionary representing the updated RepoConfig for the selected backend.
         """
-        rconfig = config
+        rconfig = config.model_copy()
         for online_store in config.online_store.online_stores:
             if online_store.type.split(".")[-1].lower() == online_store_type.lower():
-                rconfig.online_config = online_store.conf
-                rconfig.online_config["type"] = online_store.type
-        data = rconfig.__dict__
+                conf = dict(online_store.conf)
+                conf["type"] = online_store.type
+                rconfig.online_config = conf
+        data = dict(rconfig.__dict__)
         data["registry"] = data["registry_config"]
         data["offline_store"] = data["offline_config"]
         data["online_store"] = data["online_config"]
@@ -159,6 +166,31 @@ class HybridOnlineStore(OnlineStore):
     def _get_routing_tag_value(self, table: FeatureView, config: RepoConfig):
         tag_name = getattr(config.online_store, "routing_tag", "tribe")
         return table.tags.get(tag_name)
+
+    def _group_tables_by_backend(
+        self, tables: Sequence[FeatureView], config: RepoConfig
+    ) -> Dict[str, List[FeatureView]]:
+        """
+        Bucket FeatureViews by the value of their routing tag, preserving order.
+
+        Args:
+            tables: FeatureViews to group.
+            config: Feast RepoConfig. Must be the hybrid config, not a backend's.
+        Returns:
+            A dict of tag value -> the FeatureViews routed to it.
+        Raises:
+            ValueError: If a FeatureView does not have the required tag.
+        """
+        grouped: Dict[str, List[FeatureView]] = defaultdict(list)
+        for table in tables:
+            tag_value = self._get_routing_tag_value(table, config)
+            if not tag_value:
+                tag_name = getattr(config.online_store, "routing_tag", "tribe")
+                raise ValueError(
+                    f"FeatureView must have a '{tag_name}' tag to use HybridOnlineStore."
+                )
+            grouped[tag_value].append(table)
+        return grouped
 
     def online_write_batch(
         self,
@@ -266,28 +298,28 @@ class HybridOnlineStore(OnlineStore):
             ValueError: If a FeatureView does not have the required tag.
             NotImplementedError: If no online store is found for a tag value.
         """
-        for table in tables_to_keep:
-            tribe = self._get_routing_tag_value(table, config)
-            if not tribe:
-                tag_name = getattr(config.online_store, "routing_tag", "tribe")
-                raise ValueError(
-                    f"FeatureView must have a '{tag_name}' tag to use HybridOnlineStore."
-                )
+        keep_by_backend = self._group_tables_by_backend(tables_to_keep, config)
+        delete_by_backend = self._group_tables_by_backend(tables_to_delete, config)
+
+        for tribe in list(keep_by_backend) + [
+            t for t in delete_by_backend if t not in keep_by_backend
+        ]:
             online_store = self._get_online_store(tribe, config)
-            if online_store:
-                config = RepoConfig(**self._prepare_repo_conf(config, tribe))
-                online_store.update(
-                    config,
-                    tables_to_delete,
-                    tables_to_keep,
-                    entities_to_delete,
-                    entities_to_keep,
-                    partial,
-                )
-            else:
+            if not online_store:
                 raise NotImplementedError(
                     f"No online store found for {getattr(config.online_store, 'routing_tag', 'tribe')} tag '{tribe}'. Please check your configuration."
                 )
+            # Each backend gets only the tables routed to it, and a config derived
+            # from the hybrid one -- `config` itself must keep its `routing_tag`
+            # for the remaining backends in this loop.
+            online_store.update(
+                RepoConfig(**self._prepare_repo_conf(config, tribe)),
+                delete_by_backend.get(tribe, []),
+                keep_by_backend.get(tribe, []),
+                entities_to_delete,
+                entities_to_keep,
+                partial,
+            )
 
     def teardown(
         self,
@@ -303,25 +335,24 @@ class HybridOnlineStore(OnlineStore):
             tables: Sequence of FeatureViews to teardown.
             entities: Sequence of Entities to teardown.
         """
-        # Use a set of (tribe, store_type, conf_id) to avoid duplicate teardowns for the same instance
-        tribes_seen = set()
-        online_stores_cfg = getattr(config.online_store, "online_stores", [])
         tag_name = getattr(config.online_store, "routing_tag", "tribe")
+        by_backend: Dict[str, List[FeatureView]] = defaultdict(list)
         for table in tables:
             tribe = table.tags.get(tag_name)
-            if not tribe:
-                continue
-            # Find all store configs matching this tribe (supporting multiple instances of the same type)
-            for store_cfg in online_stores_cfg:
-                store_type = store_cfg.type
-                # Use id(store_cfg.conf) to distinguish different configs of the same type
-                key = (tribe, store_type, id(store_cfg.conf))
-                if key in tribes_seen:
-                    continue
-                tribes_seen.add(key)
-                # Only select the online store if tribe matches the type (or you can add a mapping in config for more flexibility)
-                if tribe.lower() == store_type.split(".")[-1].lower():
-                    online_store = self._get_online_store(tribe, config)
-                    if online_store:
-                        config = RepoConfig(**self._prepare_repo_conf(config, tribe))
-                        online_store.teardown(config, tables, entities)
+            # An untagged table was never routed anywhere, so there is nothing to
+            # tear down for it. Unlike `update`, this is not an error.
+            if tribe:
+                by_backend[tribe].append(table)
+
+        # One teardown per backend, with that backend's own tables. Teardown used
+        # to walk every (table, store config) pair and rebind `config` as it went,
+        # which tore down the wrong tables and left the parent config pointing at
+        # a backend that has no `online_stores` to route with.
+        for tribe, backend_tables in by_backend.items():
+            online_store = self._get_online_store(tribe, config)
+            if online_store:
+                online_store.teardown(
+                    RepoConfig(**self._prepare_repo_conf(config, tribe)),
+                    backend_tables,
+                    entities,
+                )
